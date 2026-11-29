@@ -1,0 +1,101 @@
+name: Prepare repository routing
+
+# Trigger matrix (across prepare.yml and release.yml):
+#   1. Human pushes tools/sources.json or repository.jonisb/addon.xml to master:
+#        - prepare.yml runs `prepare` (loop guard allows non-bot commits).
+#        - Runs `tools/build_repo.py --prepare-manifest`.
+#        - If routing is unchanged: exits 0 (no commit, no tag, `release` skipped).
+#        - If routing changed: commits bumped `repository.jonisb/addon.xml` to master,
+#          creates and pushes tag `v<version>`, then invokes `release.yml` via
+#          `workflow_call` with that tag.
+#   2. Bot commit/tag pushed by `prepare` (using GITHUB_TOKEN):
+#        - Does NOT re-trigger `prepare.yml`: GitHub suppresses `on: push` for
+#          GITHUB_TOKEN, AND `prepare` explicitly blocks `github-actions[bot]`
+#          and bot commit-message prefixes.
+#        - Does NOT double-trigger `release.yml`'s `on: push: tags`: GitHub
+#          suppresses `on: push` for GITHUB_TOKEN, AND `release.yml` explicitly
+#          blocks `github-actions[bot]` on `push` events.
+#   3. Human manually pushes a `v*` tag:
+#        - `prepare.yml` does not run (tag push, not master branch push).
+#        - `release.yml` runs `release` -> `publish-indexes` directly.
+#   4. Plugin repo sends `repository_dispatch` (type `addon-released`):
+#        - `prepare.yml` does not run.
+#        - `release.yml` skips `release` and runs `publish-indexes` only.
+#   5. Bot index commit pushed by `publish-indexes`:
+#        - Does not touch `tools/sources.json` or `repository.jonisb/addon.xml`,
+#          is pushed with GITHUB_TOKEN, and is blocked by the bot loop guard.
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'tools/sources.json'
+      - 'repository.jonisb/addon.xml'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    if: >-
+      github.actor != 'github-actions[bot]' &&
+      !startsWith(github.event.head_commit.message, 'Prepare repository routing') &&
+      !startsWith(github.event.head_commit.message, 'Publish Kodi indexes')
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.prepare.outputs.tag }}
+    steps:
+      - name: Check out master
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/master
+          fetch-depth: 0
+          persist-credentials: true  # Uses checkout's default GITHUB_TOKEN.
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Prepare manifest, commit bump, and push tag
+        id: prepare
+        run: |
+          set -euo pipefail
+          python3 tools/build_repo.py --prepare-manifest
+          if git diff --quiet -- repository.jonisb/addon.xml; then
+            echo 'Repository routing unchanged; skipping commit and tag.'
+            exit 0
+          fi
+
+          version="$(python3 -c "import xml.etree.ElementTree as ET; print(ET.parse('repository.jonisb/addon.xml').getroot().get('version', ''))")"
+          if [[ -z "$version" ]]; then
+            echo '::error::Could not read version from repository.jonisb/addon.xml'
+            exit 1
+          fi
+          tag="v${version}"
+
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            echo "::error::Tag ${tag} already exists; refusing to overwrite."
+            exit 1
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git add -- repository.jonisb/addon.xml
+          git commit -m "Prepare repository routing for ${tag}" -- repository.jonisb/addon.xml
+          git tag "${tag}"
+          # Push master before the tag so the remote branch holds the tagged
+          # commit (a non-force push fails before tagging if master advanced).
+          git push origin HEAD:refs/heads/master
+          git push origin "refs/tags/${tag}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}

@@ -13,25 +13,50 @@ Git holds the text indexes (`addons.xml`, `addons.xml.md5`, and `feeds/*.xml` an
 - **`tools/build_repo.py` verifies sidecars:** It downloads each release ZIP in memory, fetches `<zip-url>.sha256`, and verifies the digest matches the ZIP bytes before writing any index. If an asset is missing or a digest is mismatched, the build fails without advertising an unverified release.
 - **Artwork caveat:** With a relative `<path>`, Kodi resolves relative `<assets>` under the equivalent directory in `<artdir>` (which defaults to `<datadir>`). For example, host a release at `<artdir>/v0.0.2/<icon-or-other-asset>`, not just `<artdir>/<icon-or-other-asset>`. An add-on whose released `addon.xml` declares no `<assets>` is unaffected. For an add-on that does ship artwork, set `"artdir": "https://.../"` on its `tools/sources.json` entry; this URL applies to the whole origin's `<dir>`.
 
-## Release the repository addon
+## Automated release & index flow
 
-1. Before tagging, run `python3 tools/build_repo.py --prepare-manifest` if routing changes. It updates the `<dir>` blocks and bumps the patch version only if routing actually changed. For other releases after the first, raise the version in `repository.jonisb/addon.xml` manually. Commit and push the prepared source to `master` first.
-2. From the current `master` tip, push the tag matching `repository.jonisb/addon.xml`. For the first release (`0.0.1`):
+This repository is self-maintaining via two GitHub Actions workflows: [`.github/workflows/prepare.yml`](.github/workflows/prepare.yml) and [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
-   ```bash
-   git tag v0.0.1
-   git push origin v0.0.1
-   ```
+### Adding or updating routing (`tools/sources.json` push to `master`)
 
-   The workflow triggers on `v*` but accepts only stable numeric tags matching the manifest. Keep `master` at the tagged commit until the run finishes.
+When you edit `tools/sources.json` (or `repository.jonisb/addon.xml`) and push to `master`, no manual tagging is needed:
 
-The tag push starts one run of [the release workflow](.github/workflows/release.yml). It builds the installer from the tagged manifest, publishes the ZIP and `.sha256` to GitHub Releases, then verifies the published assets and regenerates **all** indexes. Asset verification has up to five attempts to allow for publication delays; if any ZIP or sidecar still fails verification, the job fails without pushing an index. Only the add-on selected on the command line (`--addon repository.jonisb`) takes its version from the tag; every other configured add-on retains its indexed version (or its configured initial version).
+1. **`prepare.yml`** runs `python3 tools/build_repo.py --prepare-manifest`.
+   - If routing is unchanged, the job exits cleanly with no commit, no tag, and no release (idempotent no-op).
+   - If routing changed (for example, a new GitHub Releases origin or `artdir` was added), `--prepare-manifest` rewrites the `<dir>` blocks in `repository.jonisb/addon.xml` and bumps its patch version (`0.0.1` → `0.0.2`).
+2. **`prepare.yml`** commits only `repository.jonisb/addon.xml` to `master`, creates tag `v<version>` on that commit, pushes `master` first and then the tag, and invokes `release.yml` via `workflow_call`.
+3. **`release.yml` (`release` job)** checks out the tagged commit, builds `repository.jonisb-<version>.zip` and its `.sha256` sidecar, and publishes both to GitHub Releases.
+4. **`release.yml` (`publish-indexes` job)** downloads and verifies every configured add-on's release ZIP and `.sha256` sidecar (up to 5 attempts with backoff for release propagation), then commits and pushes **only** index files (`feeds/*.xml`, `feeds/*.xml.md5`, `addons.xml`, `addons.xml.md5`) to `master`. It skips the commit if indexes are unchanged and refuses to push if `master` advanced unexpectedly.
 
-On success, `master` gets at most one bot commit containing only `feeds/*.xml`, their `.md5` files, `addons.xml`, and `addons.xml.md5`. The tag still points to the source commit; the ZIP and `.sha256` live in Releases, not Git. The workflow skips a commit when the indexes are unchanged and refuses to push changed indexes if `master` advanced. In that case the release may already exist; regenerate on the current `master` with `python3 tools/build_repo.py --addon repository.jonisb --version <released-version>` and review the diff before committing the indexes. Direct pushes by `GITHUB_TOKEN` must be allowed on `master`.
+### Manual tag releases (metadata-only bumps)
 
-The committed `addons.xml`/`feeds/` for `0.0.1` were produced locally with the same generator, substituting the local `--build-installer` ZIP and its sidecar for the not-yet-published release assets. They are what CI regenerates from the published release, so the first run's bot commit should be empty and skipped.
+If you bump `repository.jonisb/addon.xml` manually without changing routing, push a matching `v<version>` tag from the `master` tip:
 
-**Why prepare before tagging?** The installer needs its final routing before it can be published, and the index generator needs that published installer before it can advertise it. The workflow never runs `--prepare-manifest` or bumps the manifest: it only writes indexes after release. Its branch commit does not trigger this tag-only workflow. `--dry-run` shows routes, but does not validate assets. If you change or remove the repository addon's own update origin, existing installations may need a manual reinstall.
+```bash
+git tag v0.0.2
+git push origin v0.0.2
+```
+
+`release.yml` triggers directly on `push: tags: ['v*']` and runs the same `release` → `publish-indexes` pipeline.
+
+### Plugin release notifications (`repository_dispatch`)
+
+When a plugin repository (such as `jonisb/MFK`) publishes a new release, its workflow can POST a `repository_dispatch` event to `jonisb/Kodi_addons`:
+
+- **Endpoint:** `POST https://api.github.com/repos/jonisb/Kodi_addons/dispatches`
+- **Event type:** `addon-released`
+- **Payload (optional):** `{"addon": "<addon-id>", "version": "<version>", "tag": "v<version>"}`
+- **Required secret in the plugin repo:** `REPO_DISPATCH_TOKEN` — a Personal Access Token with write access to `jonisb/Kodi_addons` (classic PAT with `repo` scope, or fine-grained PAT with **Contents: Read and write** on `jonisb/Kodi_addons`). GitHub's default `GITHUB_TOKEN` cannot dispatch events across repositories.
+
+On `addon-released`, `release.yml` skips the `release` job and runs only `publish-indexes` against `master`. If the dispatched add-on is not configured in `tools/sources.json`, or if routing changed without a repo-addon release, `publish-indexes` fails fast with an error telling you to update `tools/sources.json` on `master` first.
+
+### Loop prevention
+
+Both workflows have explicit, layered loop guards:
+
+- **`prepare.yml`** runs only on pushes to `master` touching `tools/sources.json` or `repository.jonisb/addon.xml`, AND its `prepare` job requires `github.actor != 'github-actions[bot]'` and rejects commit messages starting with `Prepare repository routing` or `Publish Kodi indexes`.
+- **`release.yml`** requires `github.actor != 'github-actions[bot]'` on `push` events, so a bot-pushed tag never double-triggers the tag workflow (it runs once via `workflow_call` from `prepare.yml`).
+- All bot commits and tags in this repo use `GITHUB_TOKEN`, which GitHub Actions also suppresses from triggering `on: push` workflows. Direct pushes by `GITHUB_TOKEN` must be allowed on `master`.
 
 ## Installing in Kodi
 
@@ -42,15 +67,18 @@ The committed `addons.xml`/`feeds/` for `0.0.1` were produced locally with the s
 
 ## Adding another addon
 
-This repository currently publishes only `repository.jonisb`; `plugin.video.mfk` (from [jonisb/MFK](https://github.com/jonisb/MFK)) will be added later, once this single-add-on flow is verified end to end. Adding any add-on is two things:
+Adding any add-on requires two things:
 
-1. A `tools/sources.json` entry with its `url_template` (`https://github.com/<owner>/<repo>/releases/download/v{version}/<addon-id>-{version}.zip`) and, optionally, an initial `version`; optional `artdir` applies to the entire origin.
-2. That add-on's release publishing `<addon-id>-<version>.zip` **and** its `.sha256` sidecar — the generator verifies both before writing any index and fails loudly otherwise.
+1. A `tools/sources.json` entry with its `url_template` (`https://github.com/<owner>/<repo>/releases/download/v{version}/<addon-id>-{version}.zip`) and an initial `version` (optional `artdir` applies to the entire origin).
+2. That add-on's release publishing `<addon-id>-<version>.zip` **and** its `.sha256` sidecar — `tools/build_repo.py` verifies both before writing any index and fails loudly otherwise.
 
-Publish the add-on's ZIP and `.sha256` under its `v<version>` tag first. If the add-on introduces or changes an origin, prepare and release the repository addon as described above (a new `<dir>` needs a repository version bump) before publishing the new indexes. Then regenerate and review the diff:
+### Add-on from a NEW origin (e.g. first add-on from `jonisb/MFK`)
 
-```bash
-python3 tools/build_repo.py --addon repository.jonisb --tag v0.0.1  # substitute released tag
-```
+1. Publish the add-on's release ZIP and `.sha256` sidecar in its own repo first (so asset verification succeeds).
+2. Add the entry to `tools/sources.json`, commit, and push to `master`.
+3. `prepare.yml` automatically detects the new origin, bumps `repository.jonisb/addon.xml`, commits the bump, pushes the new `v<version>` tag, releases the updated repository add-on, and regenerates all indexes.
 
-`--addon`/`--version`/`--tag` only override the selected add-on's version: the run always regenerates **every** configured add-on, carrying the others forward from the existing index. Commit and push all generated indexes to `master`. Do not commit any ZIPs or their sidecars.
+### Add-on from an EXISTING origin (or a new version of an already-configured add-on)
+
+- **New version of an existing add-on:** If the plugin repo has the `repository_dispatch` notify step and `REPO_DISPATCH_TOKEN` configured, releasing the plugin automatically refreshes the indexes here — no commit to `Kodi_addons` is needed.
+- **Second add-on from an already-configured origin:** Add it to `tools/sources.json` and push to `master` (routing is unchanged, so `prepare.yml` is a no-op), then trigger an `addon-released` dispatch or regenerate indexes locally with `python3 tools/build_repo.py` and push the index files. Do not commit any ZIPs or their sidecars.

@@ -2,21 +2,59 @@ name: Release repository addon
 
 # Stable numeric v tags only. The tagged addon.xml is the version source;
 # the builder rejects a tag that does not exactly match that manifest.
+#
+# Trigger matrix (with prepare.yml):
+#   - push tags 'v*' (human): runs `release` -> `publish-indexes`.
+#     Bot-pushed tags are blocked both by GitHub's GITHUB_TOKEN suppression
+#     and by the explicit `github.actor != 'github-actions[bot]'` guard.
+#   - workflow_call (from prepare.yml after manifest bump + tag push):
+#     runs `release` -> `publish-indexes` for `inputs.tag`.
+#   - repository_dispatch (type `addon-released`, from a plugin repo):
+#     skips `release` and runs `publish-indexes` only.
 on:
   push:
     tags:
       - 'v*'
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Repository addon version tag (e.g. v0.0.2)'
+        required: true
+        type: string
+  repository_dispatch:
+    types:
+      - addon-released
 
 permissions:
   contents: write
 
 jobs:
   release:
+    if: >-
+      github.event_name == 'workflow_call' ||
+      (github.event_name == 'push' && github.actor != 'github-actions[bot]')
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$REF_NAME}"
+          if [[ -z "$tag" ]]; then
+            echo '::error::Missing release tag'
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - name: Check out tagged commit
         uses: actions/checkout@v4
         with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
           fetch-depth: 0
           persist-credentials: true  # Uses checkout's default GITHUB_TOKEN.
 
@@ -27,9 +65,12 @@ jobs:
 
       - name: Build repository release zip and sidecar
         id: build
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          python3 tools/build_repo.py --build-installer --tag "$GITHUB_REF_NAME"
-          version="${GITHUB_REF_NAME#v}"
+          set -euo pipefail
+          python3 tools/build_repo.py --build-installer --tag "$RELEASE_TAG"
+          version="${RELEASE_TAG#v}"
           zip_path="repository.jonisb-${version}.zip"
           test -f "$zip_path" && test -f "$zip_path.sha256" || { echo 'Missing release assets' >&2; exit 1; }
           echo "zip_path=$zip_path" >> "$GITHUB_OUTPUT"
@@ -37,24 +78,91 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.meta.outputs.tag }}
           files: |
             ${{ steps.build.outputs.zip_path }}
             ${{ steps.build.outputs.zip_path }}.sha256
           fail_on_unmatched_files: true
           generate_release_notes: true
 
-      # Run --prepare-manifest before tagging if routing changed. CI packages
-      # that manifest unchanged, then verifies the published ZIPs and sidecars
-      # before writing indexes. The one possible bot commit is index-only and
-      # is on master, so it cannot retrigger this tag-only workflow.
+  publish-indexes:
+    needs: [release]
+    if: >-
+      always() && (
+        (github.event_name == 'repository_dispatch' && needs.release.result == 'skipped') ||
+        needs.release.result == 'success'
+      )
+    runs-on: ubuntu-latest
+    concurrency:
+      group: kodi-repo-indexes
+      cancel-in-progress: false
+    steps:
+      - name: Check out target ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'repository_dispatch' && 'refs/heads/master' || format('refs/tags/{0}', needs.release.outputs.tag) }}
+          fetch-depth: 0
+          persist-credentials: true  # Uses checkout's default GITHUB_TOKEN.
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # Verifies every configured release ZIP and .sha256 sidecar before writing
+      # any index. On repository_dispatch, fails fast if routing changed (a new
+      # origin must be added via tools/sources.json on master so prepare.yml
+      # bumps and releases repository.jonisb first).
       - name: Generate indexes from published release assets
+        id: generate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+          DISPATCH_ADDON: ${{ github.event.client_payload.addon }}
+          DISPATCH_VERSION: ${{ github.event.client_payload.version }}
+          DISPATCH_TAG: ${{ github.event.client_payload.tag }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          set -euo pipefail
+          args=()
+          if [[ "$EVENT_NAME" == 'repository_dispatch' ]]; then
+            addon="$DISPATCH_ADDON"
+            version="${DISPATCH_VERSION:-${DISPATCH_TAG#v}}"
+            if [[ -n "$addon" && -z "$version" ]] || [[ -z "$addon" && -n "$version" ]]; then
+              echo '::error::repository_dispatch payload must supply both addon and version (or tag), or neither.'
+              exit 1
+            fi
+            if [[ -n "$addon" ]]; then
+              args=(--addon "$addon" --version "$version")
+              commit_msg="Publish Kodi indexes for ${addon} ${version}"
+            else
+              commit_msg="Publish Kodi indexes (repository_dispatch)"
+            fi
+          else
+            version="${RELEASE_TAG#v}"
+            args=(--addon repository.jonisb --version "$version")
+            commit_msg="Publish Kodi indexes for ${RELEASE_TAG}"
+          fi
+          echo "commit_msg=$commit_msg" >> "$GITHUB_OUTPUT"
+
           max_attempts=5
           for ((attempt = 1; attempt <= max_attempts; attempt++)); do
             echo "Generating indexes (attempt $attempt/$max_attempts)"
-            if python3 tools/build_repo.py --addon repository.jonisb --version "$version"; then
+            err_file="$(mktemp)"
+            if python3 tools/build_repo.py "${args[@]}" 2>"$err_file"; then
+              cat "$err_file" >&2
+              rm -f "$err_file"
               exit 0
+            fi
+            err_text="$(cat "$err_file")"
+            rm -f "$err_file"
+            echo "$err_text" >&2
+            if [[ "$err_text" == *'Repository routing changed'* ]]; then
+              echo '::error::Repository routing changed; update tools/sources.json on master so prepare.yml bumps and releases repository.jonisb before refreshing indexes.'
+              exit 1
+            fi
+            if [[ "$err_text" == *'is not configured'* ]]; then
+              echo '::error::Addon is not configured in tools/sources.json; add it on master first.'
+              exit 1
             fi
             if (( attempt < max_attempts )); then
               delay=$((5 + 5 * attempt))
@@ -66,7 +174,10 @@ jobs:
           exit 1
 
       - name: Commit and push indexes to master
+        env:
+          COMMIT_MSG: ${{ steps.generate.outputs.commit_msg }}
         run: |
+          set -euo pipefail
           index_paths=(':(top,glob)feeds/*.xml' ':(top,glob)feeds/*.xml.md5' addons.xml addons.xml.md5)
           git add -- "${index_paths[@]}"
           if git diff --cached --quiet -- "${index_paths[@]}"; then
@@ -74,21 +185,21 @@ jobs:
             exit 0
           fi
 
-          tag_commit="$(git rev-parse HEAD)"
+          expected_commit="$(git rev-parse HEAD)"
           git fetch --no-tags origin refs/heads/master
           master_commit="$(git rev-parse FETCH_HEAD)"
-          if [[ "$master_commit" != "$tag_commit" ]]; then
-            if git merge-base --is-ancestor "$tag_commit" "$master_commit" &&
+          if [[ "$master_commit" != "$expected_commit" ]]; then
+            if git merge-base --is-ancestor "$expected_commit" "$master_commit" &&
                git diff --cached --quiet "$master_commit" -- "${index_paths[@]}"; then
               echo 'master already has these indexes; skipping commit and push.'
               exit 0
             fi
-            echo '::error::master no longer points to the tagged commit; refusing to push indexes.'
+            echo '::error::master advanced since checkout; refusing to push indexes.'
             exit 1
           fi
 
           git config user.name 'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
-          git commit -m "Publish Kodi indexes for $GITHUB_REF_NAME" -- "${index_paths[@]}"
+          git commit -m "$COMMIT_MSG" -- "${index_paths[@]}"
           # A non-force push also rejects master advancing after the fetch.
           git push origin HEAD:refs/heads/master
