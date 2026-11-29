@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <addons>
-<addon id="repository.jonisb" name="jonisb Kodi Add-on Repository" version="0.0.1" provider-name="jonisb">
+<addon id="repository.jonisb" name="jonisb Kodi Add-on Repository" version="0.0.2" provider-name="jonisb">
   <requires>
     <import addon="xbmc.python" version="3.0.0" />
   </requires>
@@ -11,6 +11,12 @@
       <datadir zip="true">https://github.com/jonisb/Kodi_addons/releases/download/</datadir>
       <hashes>sha256</hashes>
     </dir>
+    <dir>
+      <info compressed="false">https://raw.githubusercontent.com/jonisb/Kodi_addons/master/feeds/jonisb-MFK.xml</info>
+      <checksum>https://raw.githubusercontent.com/jonisb/Kodi_addons/master/feeds/jonisb-MFK.xml.md5</checksum>
+      <datadir zip="true">https://github.com/jonisb/MFK/releases/download/</datadir>
+      <hashes>sha256</hashes>
+    </dir>
   </extension>
   <extension point="xbmc.addon.metadata">
     <summary lang="en_GB">jonisb's Kodi Add-on Repository</summary>
@@ -18,7 +24,7 @@
     <platform>all</platform>
     <license>MIT</license>
     <source>https://github.com/jonisb/Kodi_addons</source>
-    <path>v0.0.1/repository.jonisb-0.0.1.zip</path>
+    <path>v0.0.2/repository.jonisb-0.0.2.zip</path>
   </extension>
 </addon>
 </addons>
