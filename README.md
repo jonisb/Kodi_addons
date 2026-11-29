@@ -69,13 +69,15 @@ Both workflows have explicit, layered loop guards:
 
 Adding any add-on requires two things:
 
-1. A `tools/sources.json` entry with its `url_template` (`https://github.com/<owner>/<repo>/releases/download/v{version}/<addon-id>-{version}.zip`) and an initial `version` (optional `artdir` applies to the entire origin).
+1. A `tools/sources.json` entry with its `url_template` (`https://github.com/<owner>/<repo>/releases/download/v{version}/<addon-id>-{version}.zip`) and, for an add-on **not yet in the index**, an initial `version` (optional `artdir` applies to the entire origin). See below — `version` is required on first add, and optional afterwards.
 2. That add-on's release publishing `<addon-id>-<version>.zip` **and** its `.sha256` sidecar — `tools/build_repo.py` verifies both before writing any index and fails loudly otherwise.
 
 ### Add-on from a NEW origin (e.g. first add-on from `jonisb/MFK`)
 
 1. Publish the add-on's release ZIP and `.sha256` sidecar in its own repo first (so asset verification succeeds).
-2. Add the entry to `tools/sources.json`, commit, and push to `master`.
+2. Add the entry to `tools/sources.json` **including its `version`**, commit, and push to `master`.
+   - `version` is **required when adding an add-on that is not yet in the index.** The generator resolves a version as `--version` override → version already in the existing index → `version` in `sources.json`. A brand-new add-on has no indexed version, so omitting it aborts with `No version for <id>; add version in sources.json or use --addon <id> --version VERSION` — which fails the `prepare` job.
+   - After the add-on is in the index, the key can be dropped: subsequent versions are carried forward from the index (updated by its own release's `repository_dispatch`).
 3. `prepare.yml` automatically detects the new origin, bumps `repository.jonisb/addon.xml`, commits the bump, pushes the new `v<version>` tag, releases the updated repository add-on, and regenerates all indexes.
 
 ### Add-on from an EXISTING origin (or a new version of an already-configured add-on)
