@@ -1,0 +1,8 @@
+{
+  "default_addon": "repository.jonisb",
+  "addons": {
+    "repository.jonisb": {
+      "url_template": "https://github.com/jonisb/Kodi_addons/releases/download/v{version}/repository.jonisb-{version}.zip"
+    }
+  }
+}
