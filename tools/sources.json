@@ -3,6 +3,9 @@
   "addons": {
     "repository.jonisb": {
       "url_template": "https://github.com/jonisb/Kodi_addons/releases/download/v{version}/repository.jonisb-{version}.zip"
+    },
+    "plugin.video.mfk": {
+      "url_template": "https://github.com/jonisb/MFK/releases/download/v{version}/plugin.video.mfk-{version}.zip"
     }
   }
 }
