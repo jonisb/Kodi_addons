@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <addons>
-<addon id="plugin.video.mfk" name="M.F.K." version="0.0.4" provider-name="jonisb">
+<addon id="plugin.video.mfk" name="M.F.K." version="0.0.6" provider-name="jonisb">
   <requires>
     <import addon="xbmc.python" version="3.0.0" />
   </requires>
@@ -13,7 +13,7 @@
     <platform>all</platform>
     <license>MIT</license>
     <source>https://github.com/jonisb/MFK</source>
-    <path>v0.0.4/plugin.video.mfk-0.0.4.zip</path>
+    <path>v0.0.6/plugin.video.mfk-0.0.6.zip</path>
   </extension>
 </addon>
 <addon id="repository.jonisb" name="jonisb Kodi Add-on Repository" version="0.0.2" provider-name="jonisb">
