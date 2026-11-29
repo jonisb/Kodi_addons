@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store
+Thumbs.db
+*.tmp
+
+# Release ZIPs stay on GitHub; the root repository installer is local only.
+/zips/
+*.zip
+/repository.jonisb-*.zip.sha256
