@@ -1,0 +1,94 @@
+name: Release repository addon
+
+# Stable numeric v tags only. The tagged addon.xml is the version source;
+# the builder rejects a tag that does not exactly match that manifest.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out tagged commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true  # Uses checkout's default GITHUB_TOKEN.
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Build repository release zip and sidecar
+        id: build
+        run: |
+          python3 tools/build_repo.py --build-installer --tag "$GITHUB_REF_NAME"
+          version="${GITHUB_REF_NAME#v}"
+          zip_path="repository.jonisb-${version}.zip"
+          test -f "$zip_path" && test -f "$zip_path.sha256" || { echo 'Missing release assets' >&2; exit 1; }
+          echo "zip_path=$zip_path" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ steps.build.outputs.zip_path }}
+            ${{ steps.build.outputs.zip_path }}.sha256
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+
+      # Run --prepare-manifest before tagging if routing changed. CI packages
+      # that manifest unchanged, then verifies the published ZIPs and sidecars
+      # before writing indexes. The one possible bot commit is index-only and
+      # is on master, so it cannot retrigger this tag-only workflow.
+      - name: Generate indexes from published release assets
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          max_attempts=5
+          for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+            echo "Generating indexes (attempt $attempt/$max_attempts)"
+            if python3 tools/build_repo.py --addon repository.jonisb --version "$version"; then
+              exit 0
+            fi
+            if (( attempt < max_attempts )); then
+              delay=$((5 + 5 * attempt))
+              echo "Index generation failed; retrying in ${delay}s."
+              sleep "$delay"
+            fi
+          done
+          echo "::error::Could not verify all release assets and generate indexes after $max_attempts attempts."
+          exit 1
+
+      - name: Commit and push indexes to master
+        run: |
+          index_paths=(':(top,glob)feeds/*.xml' ':(top,glob)feeds/*.xml.md5' addons.xml addons.xml.md5)
+          git add -- "${index_paths[@]}"
+          if git diff --cached --quiet -- "${index_paths[@]}"; then
+            echo 'Indexes unchanged; skipping commit and push.'
+            exit 0
+          fi
+
+          tag_commit="$(git rev-parse HEAD)"
+          git fetch --no-tags origin refs/heads/master
+          master_commit="$(git rev-parse FETCH_HEAD)"
+          if [[ "$master_commit" != "$tag_commit" ]]; then
+            if git merge-base --is-ancestor "$tag_commit" "$master_commit" &&
+               git diff --cached --quiet "$master_commit" -- "${index_paths[@]}"; then
+              echo 'master already has these indexes; skipping commit and push.'
+              exit 0
+            fi
+            echo '::error::master no longer points to the tagged commit; refusing to push indexes.'
+            exit 1
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git commit -m "Publish Kodi indexes for $GITHUB_REF_NAME" -- "${index_paths[@]}"
+          # A non-force push also rejects master advancing after the fetch.
+          git push origin HEAD:refs/heads/master
